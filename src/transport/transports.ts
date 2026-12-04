@@ -1,4 +1,5 @@
-import express from "express";
+import express, { Request, Response, NextFunction } from "express";
+import crypto from "crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -60,6 +61,32 @@ export const logger = {
 };
 
 /**
+ * Optional shared-secret auth. If MCP_TOKEN is not set, the server is open
+ * (fine for local dev). If it is set, requests must send either:
+ *   - header:  Authorization: Bearer <token>
+ *   - or URL:  /mcp/<token>
+ */
+const MCP_TOKEN = process.env.MCP_TOKEN;
+
+function tokenMatches(candidate?: string): boolean {
+  if (!MCP_TOKEN || !candidate) return false;
+  const a = Buffer.from(candidate);
+  const b = Buffer.from(MCP_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function requireToken(req: Request, res: Response, next: NextFunction) {
+  if (!MCP_TOKEN) return next();
+  const bearer = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+  if (tokenMatches(bearer) || tokenMatches(req.params.token)) return next();
+  res.status(401).json({
+    jsonrpc: "2.0",
+    error: { code: -32001, message: "Unauthorized" },
+    id: null
+  });
+}
+
+/**
  * Setup stdio transport for command line usage
  * @param server MCP server instance
  */
@@ -85,7 +112,7 @@ export function setupHttpTransport(server: McpServer, app: express.Application):
       app.use(express.json());
 
       // StreamableHTTP endpoint (modern MCP transport)
-      app.post("/mcp", async (req, res) => {
+      app.post(["/mcp", "/mcp/:token"], requireToken, async (req, res) => {
         try {
           // Create a new transport for each request to prevent request ID collisions
           const transport = new StreamableHTTPServerTransport({
@@ -112,6 +139,15 @@ export function setupHttpTransport(server: McpServer, app: express.Application):
             });
           }
         }
+      });
+
+      // Stateless server: GET/DELETE on /mcp are not supported
+      app.all(["/mcp", "/mcp/:token"], (_req, res) => {
+        res.status(405).set("Allow", "POST").json({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: "Method not allowed." },
+          id: null
+        });
       });
 
       app.get('/', (_, res) => {
